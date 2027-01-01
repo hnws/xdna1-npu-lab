@@ -6,7 +6,7 @@ Ollama, FastFlowLM and AMD Lemonade don't support this NPU generation, and AMD's
 
 | What | Result | Directory |
 |---|---|---|
-| Frigate detector: YOLO-NAS-L 320, XINT8 with AdaRound, via AMD's Vitis AI runtime | **18.8 ms, 57 detections/s, +6 W; keeps 95.7% of FP32 detections**; runs in Frigate 0.18 via its `zmq` detector | `yolonas_int8/`, `frigate_npu/` |
+| Frigate detector: YOLO-NAS-L 320, XINT8 with AdaRound, via AMD's Vitis AI runtime | **18.8 ms, 57 detections/s, +6 W; keeps 95.7% of FP32 detections**; runs in Frigate 0.18 and 0.19 via its `zmq` detector | `yolonas_int8/`, `frigate_npu/` |
 | Hand-built CNN inference on mlir-aie (IRON): ResNet-50, then YOLO-NAS-L | correct, but 118 ms per detection: the CPU work between layers dominates | `mlir_aie/` |
 | Shape-agnostic bf16 GEMM: one resident NPU program for all shapes | up to 1.58 TFLOPS; avoids the driver's 6-context limit | `mlir_aie/npu_gemm.py` |
 | LLM on the NPU: Qwen2.5-0.5B, all linear layers on the NPU, Ollama/OpenAI-compatible API | works, but only 2.5 tokens/s | `llm/` |
@@ -41,7 +41,7 @@ Measured on the 8600G (accuracy is compared on 100 held-out snapshots against th
 | CPU, YOLO-NAS-L FP32 (onnxruntime) | ~70 ms | 14.9/s | 1.86 J | 100% |
 | RTX 3060 Ti, YOLO-NAS-L FP32 (Frigate's onnx detector) | 11.4 ms | | | 100% |
 
-989 of the 996 graph nodes run on the NPU. Inside Frigate (zmq round trip included), it reports 23.7 ms and tops out at about 42 detections/s.
+989 of the 996 graph nodes run on the NPU. Inside Frigate 0.19 (zmq round trip included), it reports about 20 ms and tops out at about 50 detections/s. Frigate 0.18 converts the frames itself and sends four times as many bytes: about 22 ms.
 
 ### Build the model
 
@@ -62,14 +62,31 @@ python evaluate.py ../models/yolo_nas_l_320_xint8_adaround.onnx   # accuracy vs 
 
 ### Run it in Frigate (0.18+)
 
-Frigate's built-in `zmq` detector sends each preprocessed frame to an external process. `frigate_npu/` is that process: a sidecar container on Frigate's Docker network. Frigate's image stays stock, so NVIDIA or other hardware can keep doing stream decoding and embeddings.
+Frigate's built-in `zmq` detector sends each frame to an external process. `frigate_npu/` is that process: a sidecar container on Frigate's Docker network. Frigate's image stays stock, so NVIDIA or other hardware can keep doing stream decoding and embeddings.
 
 ```sh
 cd frigate_npu
-docker compose up -d        # needs the npu-ryzenai image from npu_bench.sh and the model in ../models
+docker compose up -d --build   # needs the npu-ryzenai image from npu_bench.sh and the model in ../models
 ```
 
-Copy `yolo_nas_l_320_xint8_adaround.onnx` into Frigate's `/config/model_cache` too. Frigate only checks that the file exists; inference happens in the sidecar. Then set:
+Copy `yolo_nas_l_320_xint8_adaround.onnx` into Frigate's `/config/model_cache` too. Frigate only checks that the file exists; inference happens in the sidecar. Then set, on Frigate 0.19 and later:
+
+```yaml
+models:
+  - scene: default
+    path: /config/model_cache/yolo_nas_l_320_xint8_adaround.onnx
+    model_type: ssd
+    width: 320
+    height: 320
+    input_tensor: nchw
+    input_pixel_format: rgb
+    input_dtype: float
+    labelmap_path: /labelmap/coco-80.txt
+    devices:
+      - zmq:tcp://frigate-npu:5555
+```
+
+<details><summary>The same for Frigate 0.18</summary>
 
 ```yaml
 detectors:
@@ -87,7 +104,24 @@ model:
   labelmap_path: /labelmap/coco-80.txt
 ```
 
-The compose file assumes Frigate's network is called `frigate_default`. `test_frigate_side.py` runs Frigate's own `LocalObjectDetector` and zmq plugin against the sidecar, so you can test before touching your config. Right after a Frigate restart, everything in view is re-detected, so expect a minute of skipped frames.
+</details>
+
+The compose file assumes Frigate's network is called `frigate_default`. Right after a Frigate restart, everything in view is re-detected, so expect a minute of skipped frames.
+
+What the sidecar does besides answering requests:
+
+- **Input conversion (Frigate 0.19+).** In the handshake it reports `input_transform_offload`. Frigate then sends the frame as captured, 0.3 MB of uint8, instead of 1.2 MB of float32, and the sidecar converts it. `OFFLOAD=0` turns this off. Frigate 0.18 ignores the flag and keeps sending float32; both forms give the same answer.
+- **Answers from the first moment.** Frigate's detector process asks for the model once, when it starts, and waits 30 s. Without an answer it never asks again, and detection stays off until Frigate is restarted. So the port answers while the model still loads: "ready" to the model question, "nothing found" to frames.
+- **NPU watchdog.** A hung NPU command never returns. When one inference takes longer than `INFER_TIMEOUT` (10 s), or ten in a row fail, the server ends itself with status 70 and Docker's restart policy starts a fresh container. Frigate picks it up at its next model question, 30 to 45 s after the hang began. After two such faults within 30 minutes the server waits 15 s to 5 minutes before it uses the NPU again.
+- **Clean stop.** `docker stop` takes about a second, and a restart costs about 2 s of detection.
+- **Status.** `docker exec frigate-npu /opt/ryzenai/bin/python /app/npu_health.py` prints counters and the last period's latency; the image's healthcheck runs the same. `docker ps` shows `unhealthy` when the server does not answer or five requests in a row failed.
+- **Stats line** every 5 minutes: detections, average, p50, p95, max, time per stage, CPU per detection. A warning follows when the average is above `SLOW_MS` (30).
+
+Tests:
+
+- `test_sidecar.py` checks the input conversion against Frigate's own, the serving loop with a fake NPU, the fast decode against the plain one bit for bit, and a running server: protocol, both input forms, bad requests, round trip. Before an update, `--keep before.npy` stores the running server's answers for your frames; afterwards `--baseline before.npy --skip-bad` compares. `collect_frames.py` builds the frames from your cameras.
+- `test_frigate_side.py` runs Frigate's own `LocalObjectDetector` and zmq plugin against the sidecar, so you can test before touching your config.
+- `PROVIDER=cpu` runs the model on the CPU, to test the server without an NPU.
 
 ### Settings that decide whether it works on Phoenix
 
@@ -132,6 +166,7 @@ The 760M processes prompts 4–6× faster than the CPU but generates only 1.0–
 | New shape's first run fails `EXEC_CMD ... err=-22` | instruction stream compiled after NPU work already ran in the process | compile every shape up front |
 | `aie.dma_bd Size exceeds [1:64]`, or a GEMM timeout | DMA buffer-descriptor dimension limited to 64 repeats | keep `N / (4n) <= 64` |
 | `static assertion ... % (4 * t)` | bf16 matmul tile | `n` must be a multiple of 16 |
+| Detections take twice as long, about 40 ms instead of 20 | the kernel's runtime power management suspended the NPU and it came back at its lowest clock level (`amdxdna` before the fix "Fix incorrect DPM level after suspend/resume") | keep the NPU out of runtime suspend: a udev rule that sets `power/control` to `on` for PCI `1022:1502`; to recover, stop the sidecar, unbind and bind the `amdxdna` driver, start it |
 | `iron` tensor data turns to garbage or segfaults | `.numpy()` is a view of freed buffer memory | `.copy()` results |
 | GPU containers fail after an NVIDIA driver update: `open /usr/lib/libnvidia-...so.<old>` | stale `/etc/cdi/nvidia.yaml` | `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml` |
 

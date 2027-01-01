@@ -77,12 +77,29 @@ def _nms(boxes, scores, iou):
     return np.array(keep, dtype=np.int64)
 
 
-def decode(outputs, conf=0.4, iou=0.4, max_det=20):
-    """Raw head outputs -> (N, 6) rows [x1, y1, x2, y2, score, class] in 320-px units."""
+def _by_level(outputs):
     by_size = {}
     for arr in outputs:
         a = arr[0]
         by_size.setdefault(a.shape[-1] * a.shape[-2], {})["cls" if a.shape[0] == 80 else "reg"] = a
+    return by_size
+
+
+def _finish(boxes, best, cls_id, conf, iou, max_det):
+    k = best > conf
+    boxes, best, cls_id = boxes[k], best[k], cls_id[k]
+    if not len(best):
+        return np.zeros((0, 6), np.float32)
+    keep = _nms(boxes + cls_id[:, None] * 8192.0, best, iou)[:max_det]
+    return np.concatenate([boxes[keep], best[keep, None], cls_id[keep, None]], 1).astype(np.float32)
+
+
+def decode_reference(outputs, conf=0.4, iou=0.4, max_det=20):
+    """The plain decode: scores and boxes for all 2100 anchors, then the threshold.
+
+    decode() must return exactly what this returns; test_sidecar.py checks it.
+    """
+    by_size = _by_level(outputs)
     boxes_l, scores_l = [], []
     for stride, gx, gy in _LEVELS:
         lv = by_size[(SIZE // stride) ** 2]
@@ -93,10 +110,60 @@ def decode(outputs, conf=0.4, iou=0.4, max_det=20):
         boxes_l.append(np.stack([ax - d[0], ay - d[1], ax + d[2], ay + d[3]], axis=1))
         scores_l.append(1 / (1 + np.exp(-cls.reshape(80, n).T)))
     boxes, sc = np.concatenate(boxes_l), np.concatenate(scores_l)
-    best, cls_id = sc.max(1), sc.argmax(1)
-    k = best > conf
-    boxes, best, cls_id = boxes[k], best[k], cls_id[k]
-    if not len(best):
+    return _finish(boxes, sc.max(1), sc.argmax(1), conf, iou, max_det)
+
+
+def _softmax_expect_few(logits, bins):
+    """_softmax_expect() for a handful of anchors.
+
+    The bins are added one after the other, which is the order numpy uses on the
+    full maps. numpy picks another order for very small arrays, and the boxes
+    would then differ in the last bits.
+    """
+    p = np.exp(logits - logits.max(axis=1, keepdims=True))
+    total = p[:, 0, :].copy()
+    for j in range(1, bins):
+        total += p[:, j, :]
+    p /= total[:, None, :]
+    expect = p[:, 0, :] * np.float32(0)
+    for j in range(1, bins):
+        expect += p[:, j, :] * np.float32(j)
+    return expect
+
+
+def decode(outputs, conf=0.4, iou=0.4, max_det=20):
+    """Raw head outputs -> (N, 6) rows [x1, y1, x2, y2, score, class] in 320-px units,
+    best score first.
+
+    A frame has a handful of objects among 2100 anchors. So the sigmoid and the
+    box regression are computed only for anchors whose best class logit can pass
+    `conf`; the rest is skipped. The result equals decode_reference(), bit for bit
+    (frigate_npu/test_sidecar.py checks that).
+    """
+    if conf >= 1.0:
         return np.zeros((0, 6), np.float32)
-    keep = _nms(boxes + cls_id[:, None] * 8192.0, best, iou)[:max_det]
-    return np.concatenate([boxes[keep], best[keep, None], cls_id[keep, None]], 1).astype(np.float32)
+    if conf > 0.0:
+        # sigmoid(x) > conf  <=>  x > logit(conf). The margin covers float rounding;
+        # the exact test on the scores is in _finish().
+        floor = np.log(conf / (1.0 - conf)) - 1e-3 - 1e-6 / (conf * (1.0 - conf))
+    else:
+        floor = -np.inf
+    by_size = _by_level(outputs)
+    boxes_l, best_l, cls_l = [], [], []
+    for stride, gx, gy in _LEVELS:
+        lv = by_size[(SIZE // stride) ** 2]
+        n = lv["cls"].shape[1] * lv["cls"].shape[2]
+        cls = lv["cls"].reshape(80, n)
+        idx = np.flatnonzero(cls.max(axis=0) > floor)
+        if not idx.size:
+            continue
+        sc = 1 / (1 + np.exp(-cls[:, idx].T))
+        d = _softmax_expect_few(lv["reg"].reshape(4, 17, n)[:, :, idx], 17) * stride
+        ax, ay = gx[idx] * stride, gy[idx] * stride
+        boxes_l.append(np.stack([ax - d[0], ay - d[1], ax + d[2], ay + d[3]], axis=1))
+        best_l.append(sc.max(1))
+        cls_l.append(sc.argmax(1))
+    if not boxes_l:
+        return np.zeros((0, 6), np.float32)
+    return _finish(np.concatenate(boxes_l), np.concatenate(best_l), np.concatenate(cls_l),
+                   conf, iou, max_det)

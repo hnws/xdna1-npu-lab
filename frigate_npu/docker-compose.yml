@@ -7,11 +7,24 @@ services:
       dockerfile: frigate_npu/Dockerfile
     image: frigate-npu
     container_name: frigate-npu
-    restart: unless-stopped
+    restart: unless-stopped   # also restarts it after the server ended itself on a hung NPU
+    init: true
+    stop_grace_period: 15s
+    cap_drop:
+      - ALL                   # the NPU needs none: the device node is open to all, memlock comes from ulimits
+    security_opt:
+      - no-new-privileges:true
     devices:
       - /dev/accel/accel0:/dev/accel/accel0
     ulimits:
       memlock: -1
+    # Settings, with their defaults. See the top of npu_zmq_detector.py.
+    # environment:
+    #   OFFLOAD: "1"          # 0: Frigate converts the frames itself, as before Frigate 0.19
+    #   INFER_TIMEOUT: "10"   # seconds before a hung inference ends the server
+    #   SLOW_MS: "30"         # warn when a 5-minute average is above this
+    #   CONF: "0.4"
+    #   IOU: "0.5"
     volumes:
       - ../models:/models:ro    # yolo_nas_l_320_xint8_adaround.onnx (built by yolonas_int8/)
       - frigate-npu-cache:/cache
