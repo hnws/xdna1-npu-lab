@@ -6,6 +6,7 @@ models/
 # Private data built from your own cameras
 yolonas_int8/data/
 images/
+*.npy
 # Local builds and caches
 .venv/
 llama.cpp/

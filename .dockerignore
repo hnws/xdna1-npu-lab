@@ -1,0 +1,7 @@
+.git
+models
+**/__pycache__
+*.tgz
+yolonas_int8/ryzenai_pkg
+yolonas_int8/vaip_cache
+yolonas_int8/data
